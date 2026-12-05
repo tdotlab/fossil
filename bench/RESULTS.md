@@ -175,3 +175,13 @@ Fossil reports all of these as overlap with undetermined direction, which is cor
 ## Limits of this measurement
 
 Fifty-seven pairs across Python, Go, Rust, JavaScript, C, C++, C#, PHP, Ruby, Lua and Objective-C, all public on GitHub. Each holdout has six to ten pairs, so a one-pair difference is suggestive at best. Results depend on GitHub's live code index, which changes. Earlier sets have been used repeatedly and overstate what the next unseen pairs will show.
+
+## 0.7 targeted regression checks (2026-12-05)
+
+These are checks on already-known misses from the fifth holdout, not a new unseen benchmark. GitHub code-search responses were obtained through an authenticated connection and replayed through Fossil's normal cache interface. The pinned subjects use the benchmark's stripped snapshots.
+
+- **Mapstructure:** fallback to the consistent root Go package name nominated the documented upstream, `mitchellh/mapstructure`, first. Its comparison found 22 source blocks, with historical direction still undetermined from the stripped snapshot.
+- **LibreSprite:** treating the separately versioned CMake project under `src/allegro` as a component kept its symbols out of application discovery queries. The documented upstream, `aseprite/aseprite`, moved into the top two leads and showed application code overlap. A direct comparison against `NewCreature/Allegro-Legacy` separately found 15 component overlap blocks and zero application coverage.
+- **Lite XL:** a direct comparison with `rxi/lite` still found 57 matching blocks. All three bundled 0.1 examples and a pre-fix 0.6 regression case replayed with their original rules.
+
+These runs do not establish a general increase in discovery accuracy. In particular, a name match or identical source without corroborating history still does not identify which project came first.

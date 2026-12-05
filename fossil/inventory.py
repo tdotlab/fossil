@@ -169,7 +169,43 @@ def statement(text_lines: list[str], number: int, m: re.Match, previous_link_end
     return found[:700]
 
 
-def inspect(root: Path, priority: frozenset[str] | set[str] = frozenset()) -> dict:
+CMAKE_PROJECT = re.compile(r'(?im)^\s*project\s*\(\s*"?([a-z][\w-]*)"?\b([^)]*)\)')
+GO_PACKAGE = re.compile(r"(?m)^\s*package\s+([a-zA-Z][a-zA-Z0-9_]*)\b")
+
+
+def nested_cmake_components(files: list[dict]) -> set[tuple[str, ...]]:
+    """A separate, explicitly versioned CMake project is a component, not proof of third-party ownership."""
+    configs = {}
+    for f in files:
+        path = Path(f["path"])
+        if path.name != "CMakeLists.txt" or f["context"] != "application":
+            continue
+        text = re.sub(r"#\[(=*)\[.*?\]\1\]", "", f["text"], flags=re.S)
+        if declaration := CMAKE_PROJECT.search(text):
+            name, args = declaration.groups()
+            var = re.escape(name.replace("-", "_"))
+            versioned = bool(re.search(r"(?i)\bVERSION\s+\d", args) or
+                re.search(rf"(?im)^\s*set\s*\(\s*{var}_VERSION\s+\"?\d+\.\d+", text))
+            configs[path.parent.parts] = name.lower(), versioned
+        elif not path.parent.parts and re.search(r"(?im)^\s*cmake_minimum_required\s*\(", text):
+            # A stripped snapshot may remove the root project name, but not its build boundary.
+            configs[()] = "", False
+    if () not in configs:
+        return set()
+    root_project = configs[()][0]
+    return {parts for parts, (name, versioned) in configs.items()
+            if parts and versioned and name != root_project and name == parts[-1].lower()}
+
+
+def root_go_package(files: list[dict]) -> str:
+    """Use a consistent package declaration only when the stronger root manifest is missing."""
+    names = {m.group(1) for f in files
+             if "/" not in f["path"] and f["path"].endswith(".go") and f["context"] == "application"
+             and (m := GO_PACKAGE.search(re.sub(r"/\*.*?\*/", "", f["text"], flags=re.S)))}
+    return next(iter(names)) if len(names) == 1 and not names & {"main"} else ""
+
+
+def inspect(root: Path, priority: frozenset[str] | set[str] = frozenset(), *, legacy_context: bool = False) -> dict:
     files, refs, pages, deps, licenses, warnings = [], [], [], set(), [], []
     total = 0
     paths = []
@@ -216,12 +252,20 @@ def inspect(root: Path, priority: frozenset[str] | set[str] = frozenset()) -> di
                     previous_link_end = max((x.end() for x in LINK.finditer(line[:m.start()])), default=0)
                     pages.append({"repository": owner + "/" + site, "path": rel, "line": number, "text": line[:700],
                                   "statement": statement(text_lines, number, m, previous_link_end), "ref": None, "page": m.group(0)})
+    if not legacy_context:
+        components = nested_cmake_components(files)
+        if components:
+            for f in files:
+                parts = Path(f["path"]).parts
+                if f["context"] == "application" and any(parts[:i] in components for i in range(1, len(parts))):
+                    f["context"] = "nested component"
     budget(files, warnings, priority)
     manifest = "\n".join(f["path"] + ":" + f["sha256"] for f in files)
     groups = search_terms(files)
     return {"digest": hashlib.sha256(manifest.encode()).hexdigest(), "files": files, "references": refs,
             "dependencies": sorted(deps), "licenses": licenses, "warnings": warnings,
             "symbols": [s for group in groups for s in group][:12], "search_terms": groups, "package_name": package_name(files),
+            "go_package_name": root_go_package(files),
             "page_references": pages,
             "source_files": sum(f["source"] for f in files)}
 
@@ -233,9 +277,26 @@ def budget(files: list[dict], warnings: list[str], priority: frozenset[str] | se
     # ends before the vendored copy the search pointed at (gofrs/uuid in bench/RESULTS.md).
     remaining = MAX_TOTAL_TOKENS
     limits = {}
-    for f in sorted(files, key=lambda f: (f["path"] not in priority, f["context"] != "application")):
-        limits[f["path"]] = min(MAX_FILE_TOKENS, remaining, len(f["tokens"]))
-        remaining -= limits[f["path"]]
+
+    def allocate(group, reserve=0):
+        nonlocal remaining
+        for f in group:
+            n = min(MAX_FILE_TOKENS, max(0, remaining - reserve), len(f["tokens"]))
+            limits[f["path"]] = n
+            remaining -= n
+
+    hit_files = sorted((f for f in files if f["path"] in priority), key=lambda f: f["context"] != "application")
+    rest = [f for f in files if f["path"] not in priority]
+    application = [f for f in rest if f["context"] == "application"]
+    nested = [f for f in rest if f["context"] == "nested component"]
+    other = [f for f in rest if f["context"] not in {"application", "nested component"}]
+    allocate(hit_files)
+    # Preserve application priority but keep bounded evidence when a recognized component
+    # would otherwise vanish from a large direct comparison.
+    reserve = min(remaining, MAX_TOTAL_TOKENS // 5, sum(min(MAX_FILE_TOKENS, len(f["tokens"])) for f in nested))
+    allocate(application, reserve)
+    allocate(nested)
+    allocate(other)
     for f in files:
         if len(f["tokens"]) > limits[f["path"]]:
             n = limits[f["path"]]

@@ -16,6 +16,7 @@ from .report import render
 MAX_HOPS = 4
 # Recorded in each case: pairs over the diff work budget are matched from shared anchors (0.6 on), not skipped.
 ANCHORED = "anchored 25-token runs"
+EVIDENCE_POLICY = "token spans and separately versioned components"
 
 
 def key(value: str) -> str:
@@ -36,7 +37,8 @@ def investigate(target: str, candidates: list[str], path: Path, *, discover: boo
         raise AcquisitionError("Case directory is not empty; choose a new case directory to preserve prior evidence")
     path.mkdir(parents=True, exist_ok=True)
     case = {"id": uuid.uuid4().hex[:12], "version": __version__, "created_at": datetime.now(timezone.utc).isoformat(),
-            "parameters": {"shingle_tokens": SHINGLE, "min_match_tokens": MIN_MATCH, "max_pairs": MAX_PAIRS, "max_diff_work": MAX_DIFF_WORK, "max_file_tokens": MAX_FILE_TOKENS, "max_total_tokens": MAX_TOTAL_TOKENS, "max_candidates": max_candidates, "diff_fallback": ANCHORED},
+            "parameters": {"shingle_tokens": SHINGLE, "min_match_tokens": MIN_MATCH, "max_pairs": MAX_PAIRS, "max_diff_work": MAX_DIFF_WORK, "max_file_tokens": MAX_FILE_TOKENS, "max_total_tokens": MAX_TOTAL_TOKENS, "max_candidates": max_candidates, "diff_fallback": ANCHORED,
+                           "evidence_policy": EVIDENCE_POLICY},
             "comparisons": [], "discovery": [], "leads": [], "limitations": [
                 "Analysis is bounded: 1 MB per file, 50 MB per snapshot, 10,000 files; ignored build/dependency directories and non-UTF-8/binary files are not analyzed.",
                 "Only supported source extensions are compared. Python uses native tokenization, normalizes quote style and removes docstrings; other languages/Python syntax failures use a heuristic lexer.",
@@ -159,16 +161,20 @@ def replay(path: Path) -> dict:
     expected = {"shingle_tokens": SHINGLE, "min_match_tokens": MIN_MATCH, "max_pairs": MAX_PAIRS, "max_diff_work": MAX_DIFF_WORK, "max_file_tokens": MAX_FILE_TOKENS, "max_total_tokens": MAX_TOTAL_TOKENS}
     if any(case.get("parameters", {}).get(k) != v for k, v in expected.items()):
         raise AcquisitionError("Replay method parameters do not match this Fossil version" + note)
+    policy = case["parameters"].get("evidence_policy")
+    if policy not in (None, EVIDENCE_POLICY):
+        raise AcquisitionError("Unrecognized evidence policy" + note)
+    legacy = policy is None
     # Never follow snapshot paths from an untrusted ledger outside the case.
     def load(item):
         root = (path / item["snapshot"]).resolve()
         if not root.is_relative_to(path.resolve()) or root == path.resolve():
             raise AcquisitionError("Unsafe snapshot path in case")
-        inv = inspect(root, frozenset(item.get("priority_paths", ())))
+        inv = inspect(root, frozenset(item.get("priority_paths", ())), legacy_context=legacy)
         if inv["digest"] != item["inventory"]["digest"]:
             raise AcquisitionError("Snapshot integrity check failed: " + item["input"])
         # Search hints steer discovery, not verdicts; they may improve between versions.
-        hints = {"symbols", "search_terms", "package_name", "page_references"}
+        hints = {"symbols", "search_terms", "package_name", "page_references", "go_package_name"}
         if {k: v for k, v in public_inventory(inv).items() if k not in hints} != {k: v for k, v in item["inventory"].items() if k not in hints}:
             raise AcquisitionError("Snapshot-derived inventory does not match case ledger: " + item["input"] + note)
         return inv
@@ -176,7 +182,7 @@ def replay(path: Path) -> dict:
     from .assessment import assess
     for old in case["comparisons"]:
         candidate = load(old["candidate"])
-        new = assess(compare(target, candidate, anchored=case["parameters"].get("diff_fallback") == ANCHORED), {**case["target"], "inventory": public_inventory(target)}, {**old["candidate"], "inventory": public_inventory(candidate)})
+        new = assess(compare(target, candidate, anchored=case["parameters"].get("diff_fallback") == ANCHORED, legacy_line_floor=legacy), {**case["target"], "inventory": public_inventory(target)}, {**old["candidate"], "inventory": public_inventory(candidate)})
         for key in ("verdict", "direction", "matches", "application_token_coverage", "confidence", "documentary", "scope", "skipped_pairs"):
             if new[key] != old[key]:
                 raise AcquisitionError("Replay mismatch: " + key + note)

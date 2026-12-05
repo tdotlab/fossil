@@ -27,7 +27,7 @@ def assess(result: dict, target: dict, candidate: dict) -> dict:
     result.update(documentary=docs, shared_commits=shared, scope="undetermined")
     result["explanation"] = {
         "code_overlap": "Distinctive source overlap is directly supported. Ancestry and direction remain undetermined without corroborating historical evidence.",
-        "component_overlap": "Overlap is confined to vendored, generated, test, or example contexts. Project-level ancestry was not established.",
+        "component_overlap": "Overlap is confined to component, vendored, generated, test, or example contexts. Project-level ancestry was not established.",
         "not_established": "Available evidence does not establish a meaningful relationship. Similar descriptions, conventions, licenses, and dependencies do not establish ancestry."
     }[result["verdict"]]
     if shared:

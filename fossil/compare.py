@@ -51,7 +51,7 @@ def anchored_blocks(a: list[str], b: list[str]) -> list[tuple[int, int, int]]:
     return blocks
 
 
-def compare(target: dict, candidate: dict, *, anchored: bool = True) -> dict:
+def compare(target: dict, candidate: dict, *, anchored: bool = True, legacy_line_floor: bool = False) -> dict:
     """Overlap between two inventories. anchored=False reproduces cases from before 0.6, which skipped over-budget pairs."""
     left = [f for f in target["files"] if f["source"] and informative(f["tokens"])]
     right = [f for f in candidate["files"] if f["source"] and informative(f["tokens"])]
@@ -105,7 +105,9 @@ def compare(target: dict, candidate: dict, *, anchored: bool = True) -> dict:
         for x, y, n in sorted(valid, key=lambda block: -block[2])[:3]:
             al = [a["token_lines"][x], a["token_lines"][x+n-1]]
             bl = [b["token_lines"][y], b["token_lines"][y+n-1]]
-            if al[1] - al[0] < 4 or bl[1] - bl[0] < 4:
+            # Keep the historical line floor only when replaying pre-0.7 cases.
+            # New cases rely on token length and identifier diversity, not layout.
+            if legacy_line_floor and (al[1] - al[0] < 4 or bl[1] - bl[0] < 4):
                 continue
             ctx = "application" if a["context"] == b["context"] == "application" else a["context"] + " / " + b["context"]
             matches.append({"kind": kind, "target_path": a["path"], "candidate_path": b["path"],

@@ -21,11 +21,16 @@ def main(argv=None) -> int:
     run.add_argument("--candidate", action="append", default=[], help="Optional candidate; repeatable")
     run.add_argument("--no-discovery", action="store_true", help="Only test explicit/prior candidates")
     run.add_argument("--exclude", action="append", default=[], metavar="OWNER/REPO", help="Ignore this repository as a discovered lead; repeatable")
-    run.add_argument("--case", type=Path, help="New, empty output directory")
-    run.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "fossil")
+    direct = sub.add_parser("compare", help="Compare exactly two inputs without searching for other candidates")
+    direct.add_argument("target", help="Target GitHub repo, local directory, or ZIP")
+    direct.add_argument("candidate", nargs=1, metavar="CANDIDATE", help="Candidate GitHub repo, local directory, or ZIP")
+    direct.set_defaults(no_discovery=True, exclude=[], max_candidates=1, follow_up=None, ai=False)
+    for command in (run, direct):
+        command.add_argument("--case", type=Path, help="New, empty output directory")
+        command.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "fossil")
+        command.add_argument("--offline", action="store_true", help="Use cached HTTP/Git data only")
+        command.add_argument("--refresh", action="store_true", help="Refresh cached GitHub data")
     run.add_argument("--max-candidates", type=int, default=4, choices=range(1, 11), metavar="1..10")
-    run.add_argument("--offline", action="store_true", help="Use cached HTTP/Git data only")
-    run.add_argument("--refresh", action="store_true", help="Refresh cached GitHub data")
     run.add_argument("--follow-up", type=Path, help="Revisit candidates from a saved case; preserve the original")
     run.add_argument("--ai", action="store_true", help="Enable optional OpenAI-compatible lead suggestions and interpretation")
     rep = sub.add_parser("replay", help="Verify and recompute a saved case without network access")
@@ -62,7 +67,9 @@ def main(argv=None) -> int:
         for c in case["comparisons"]:
             print(f"{c['candidate']['input']}: {c['verdict']} ({len(c['matches'])} source matches)")
         if not case["comparisons"]:
-            print("No candidate comparison completed; see discovery trail and limitations.")
+            print("No candidate comparison completed; see the case report for details.")
+            if args.command == "compare":
+                return 2
         return 0
     except (AcquisitionError, OSError, ValueError) as e:
         print("Fossil:", str(e), file=sys.stderr)

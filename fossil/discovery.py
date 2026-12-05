@@ -81,6 +81,7 @@ def second_hop(candidate: dict, inventory: dict, result: dict, skip: set[str]) -
     matched = {m["candidate_path"] for m in result["matches"]}
     source = (candidate.get("repository") or candidate["input"]).lower()
     found, stated = {}, {}
+    classified = {f["path"]: f["context"] for f in inventory.get("files", ())}
     for ref in inventory["references"]:
         name = repo_name(ref["repository"])
         if not name or name.lower() in skip or name.lower() == source:
@@ -91,7 +92,7 @@ def second_hop(candidate: dict, inventory: dict, result: dict, skip: set[str]) -
             found.setdefault(name.lower(), {"name": name, "files": set(), "example": ref})["files"].add(ref["path"])
         # As for the target's own credits: a project's lineage is stated in its docs; a comment
         # such as "based on CPython" in source credits one snippet, so it counts as a plain mention.
-        if credits(ref) and DOC.search(ref["path"]) and context(ref["path"], "") == "application":
+        if credits(ref) and DOC.search(ref["path"]) and classified.get(ref["path"], context(ref["path"], "")) == "application":
             stated.setdefault(name.lower(), ref)
     # A Go vendor tree or module cache spells out where a shared file came from:
     # vendor/github.com/satori/go.uuid/uuid.go, pkg/mod/github.com/!burnt!sushi/toml@v1.2.0/lex.go.
@@ -153,12 +154,13 @@ def find_candidates(target: dict, inventory: dict, client, *, ai=None, exclude: 
         if meta.get(key):
             add(meta[key]["full_name"], "GitHub fork " + key + " metadata", 100)
     links = inventory["references"] + inventory.get("page_references", [])
+    classified = {f["path"]: f["context"] for f in inventory.get("files", ())}
     for ref in links:
         relation = credits(ref)
         doc = bool(DOC.search(ref["path"]))
         # A credit inside vendored, test or generated files describes that bundled code's lineage, not the
         # target's; ranking it like a project statement lets deps/*/README files crowd out code-search hits.
-        bundled = context(ref["path"], "") != "application"
+        bundled = classified.get(ref["path"], context(ref["path"], "")) != "application"
         # A "based on X" comment in source credits a snippet: mmap code in bbolt, a Unicode helper in
         # terser. Those took the slots the upstream needed, so they rank below code search unless the
         # comment pins the exact commit it took, which marks a deliberate record of borrowed code.
@@ -172,24 +174,30 @@ def find_candidates(target: dict, inventory: dict, client, *, ai=None, exclude: 
     # tool configs, which repeat a registry or style-guide URL on every line (Cargo.lock, .hound.yml).
     mentions = {}
     for ref in links:
-        if context(ref["path"], "") == "application" and authored(ref["path"]):
+        if classified.get(ref["path"], context(ref["path"], "")) == "application" and authored(ref["path"]):
             mentions.setdefault(ref["repository"].lower(), {"name": ref["repository"], "lines": set()})["lines"].add((ref["path"], ref["line"]))
     for e in mentions.values():
         if len(e["lines"]) >= 3:
             add(e["name"], f"Target links it on {len(e['lines'])} lines", 45 + 2 * min(len(e["lines"]), 10))
     trail.append({"action": "target evidence", "detail": f"Extracted {len(ranked)} non-self repository references; these are leads, not ancestry findings"})
 
-    def search(kind, query):
+    def search(kind, query, *, package_seed=None):
         try:
             data = client.get("/search/" + kind + "?" + urlencode({"q": query, "per_page": 10}))
             items = data.get("items", [])
             trail.append({"action": "code search" if kind == "code" else "repository search", "query": query, "status": f"{len(items)} results", "results": [x.get("html_url", x.get("full_name")) for x in items]})
             if data.get("incomplete_results"):
                 trail.append({"action": "search limitation", "detail": "GitHub marked search incomplete", "query": query})
+            seeded = False
             for position, item in enumerate(items):
                 name = item.get("repository", {}).get("full_name") if kind == "code" else item.get("full_name")
                 if name:
                     rank = (60 if own_source(item.get("path")) else 45) if kind == "code" else 35
+                    if (package_seed and not seeded and repo_name(name) and name.lower() not in exclude | {own}
+                            and name.rsplit("/", 1)[-1].lower() == package_seed.lower()):
+                        # Give exactly one candidate a slot; a name match is a lead, never a verdict.
+                        add(name, f"Exact repository name for the target's Go package: {package_seed}", 71, position=position)
+                        seeded = True
                     add(name, f"GitHub {kind} search: {query}" + ("; " + item["html_url"] if item.get("html_url") else ""), rank,
                         query=query if kind == "code" else None, position=position)
             return True
@@ -219,7 +227,9 @@ def find_candidates(target: dict, inventory: dict, client, *, ai=None, exclude: 
     terms = re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", title)
     query = (" ".join(terms[:3]) or inventory.get("package_name") or target.get("repository", "").split("/")[-1]
              or Path(target["input"]).stem)
-    if query:
+    if not terms and not inventory.get("package_name") and (go_name := inventory.get("go_package_name")):
+        search("repositories", go_name + " in:name", package_seed=go_name)
+    elif query:
         search("repositories", query + " in:name,description,readme")
     if ai:
         try:
