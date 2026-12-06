@@ -14,7 +14,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from .acquire import AcquisitionError, copy_snapshot, extract_zip, git, history, repo_name
+from . import __version__
+from .acquire import AcquisitionError, LOG_LIMIT, copy_snapshot, extract_zip, git, history, repo_name
+
+CLONE_DEPTH = 500
 
 
 def split_repository(value: str) -> tuple[str, str | None]:
@@ -49,7 +52,7 @@ class GitHub:
         if self.calls >= 30:
             raise AcquisitionError("GitHub HTTP request budget (30) exhausted")
         self.calls += 1
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "fossil-investigator/0.3", "X-GitHub-Api-Version": "2022-11-28"}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": f"fossil-investigator/{__version__}", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         try:
@@ -79,6 +82,34 @@ class GitHub:
         except AcquisitionError:
             return None
 
+    def era_ref(self, value: str, until: str) -> str | None:
+        """Find a candidate commit near the target's era when candidate HEAD is >1 year newer."""
+        try:
+            name, requested_ref = split_repository(value)
+            if requested_ref:
+                return None
+            until_dt = datetime.fromisoformat(until.replace("Z", "+00:00"))
+            if until_dt.tzinfo is None:
+                until_dt = until_dt.replace(tzinfo=timezone.utc)
+            meta = self.get("/repos/" + name)
+            pushed = meta.get("pushed_at")
+            if not pushed:
+                return None
+            pushed_dt = datetime.fromisoformat(pushed.replace("Z", "+00:00"))
+            if pushed_dt.tzinfo is None:
+                pushed_dt = pushed_dt.replace(tzinfo=timezone.utc)
+            if (pushed_dt - until_dt).days <= 365:
+                return None
+            canon = repo_name(meta.get("full_name", name)) or name
+            commits = self.get("/repos/" + canon + "/commits?" + urlencode({"until": until, "per_page": 1}))
+            if isinstance(commits, list) and commits and isinstance(commits[0], dict):
+                sha = commits[0].get("sha")
+                if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+                    return sha
+        except (AcquisitionError, ValueError, TypeError):
+            return None
+        return None
+
     def acquire(self, value: str, destination: Path) -> dict:
         name, requested_ref = split_repository(value)
         warnings = []
@@ -96,19 +127,19 @@ class GitHub:
                 raise AcquisitionError("Offline Git cache miss: " + name)
             with tempfile.TemporaryDirectory(dir=repo.parent) as tmp:
                 tmp_path = Path(tmp)
-                git(tmp_path, "clone", "--depth", "200", "--no-checkout", "--", "https://github.com/" + name + ".git", "repo", timeout=180)
+                git(tmp_path, "clone", "--depth", str(CLONE_DEPTH), "--no-checkout", "--", "https://github.com/" + name + ".git", "repo", timeout=180)
                 shutil.move(str(tmp_path / "repo"), repo)
         elif self.refresh and not self.offline:
-            git(repo, "fetch", "--depth", "200", "origin", timeout=180)
+            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", timeout=180)
             # Fetch a default-branch HEAD even if the branch name changed.
-            git(repo, "fetch", "--depth", "200", "origin", "HEAD", timeout=180)
+            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", "HEAD", timeout=180)
             git(repo, "update-ref", "HEAD", "FETCH_HEAD")
         try:
             revision = git(repo, "rev-parse", "--verify", "--end-of-options", (requested_ref or "HEAD") + "^{commit}").strip()
         except AcquisitionError:
             if self.offline or not requested_ref:
                 raise AcquisitionError("Requested revision unavailable in Git cache")
-            git(repo, "fetch", "--depth", "200", "origin", requested_ref, timeout=180)
+            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", requested_ref, timeout=180)
             revision = git(repo, "rev-parse", "FETCH_HEAD").strip()
         # git archive only reads the object database; no checkout filters/hooks execute.
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,5 +152,5 @@ class GitHub:
         for key in ("parent", "source"):
             if meta.get(key):
                 selected[key] = {k: meta[key][k] for k in ("full_name", "html_url") if k in meta[key]}
-        warnings.append("Git history limited to depth 200 and up to 500 sampled commits; cached revision reused unless --refresh is supplied.")
+        warnings.append(f"Git history limited to depth {CLONE_DEPTH} and up to {LOG_LIMIT} sampled commits; cached revision reused unless --refresh is supplied.")
         return {"input": "https://github.com/" + name + ("@" + requested_ref if requested_ref else ""), "requested_ref": requested_ref, "repository": name, "kind": "github", "metadata": selected, "git": h, "warnings": warnings}

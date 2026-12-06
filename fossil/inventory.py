@@ -246,7 +246,7 @@ def budget(files: list[dict], warnings: list[str], priority: frozenset[str] | se
 SUPPORT_DIRS = {"scripts", "devscripts", "tools", "docs", "doc", "build", "ci", "benchmarks", "bench", ".github"}
 SUPPORT_FILES = {"setup.py", "noxfile.py", "conftest.py", "fabfile.py", "build.js", "build.py", "gulpfile.js", "gruntfile.js", "webpack.config.js"}
 # PHP's `use function name;` imports a function; it does not define one.
-DEFINITION = re.compile(r"\b(?<!\buse\s)(?:def|function|class|func|fn|struct|interface|enum|trait)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{11,})")
+DEFINITION = re.compile(r"\b(?<!\buse\s)(?:def|function|class|record|func|fn|struct|interface|enum|trait)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{11,})")
 # C-family top-level functions: a declaration at column 0 whose name is followed by "(".
 C_DEFINITION = re.compile(r"^(?!(?:return|else|if|while|for|switch|case|typedef|extern)\b)[A-Za-z_][\w \t\*&:<>,]*?[\s\*&]([A-Za-z_]\w{11,})\s*\([^;]*$", re.M)
 C_FAMILY = {".c", ".h", ".cpp", ".hpp", ".cc", ".m"}
@@ -255,35 +255,68 @@ SHELL_DEFINITION = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][\w]{11,})\s*\(\)"
 JS_DEFINITION = re.compile(DEFINITION.pattern + r"|(?:^|[\s.,{])([A-Za-z_$][\w$]{11,})\s*[:=]\s*(?:async\s+)?function\b"
                            r"|\b(?:const|let|var)\s+([A-Za-z_$][\w$]{11,})\s*=\s*(?:async\s*)?(?:\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>")
 JS_FAMILY = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"}
+# C# and Java methods often carry distinctive names inside short-named classes.
+JVM_CLR_DEFINITION = re.compile(
+    DEFINITION.pattern
+    + r"|\b(?:public|private|protected|internal)\s+(?:(?:static|virtual|override|async|sealed|final|abstract|synchronized|extern|unsafe|new|partial)\s+)*[A-Za-z_][\w<>,.\[\]?]*\s+([A-Za-z_]\w{11,})\s*\("
+)
+JVM_CLR_FAMILY = {".cs", ".java"}
 
 
 def parts(name: str) -> int:
     return len([p for p in re.split(r"_|(?<=[a-z0-9])(?=[A-Z])", name) if p])
 
 
+def _extract_group(f: dict, seen: set[str]) -> list[str]:
+    group = []
+    suffix = Path(f["path"]).suffix.lower()
+    shell = suffix == ".sh" or (suffix == "" and re.match(r"#!.*\b(?:ba|z|k|da)?sh\b", f["text"]))
+    if suffix in C_FAMILY:
+        pattern = C_DEFINITION
+    elif shell:
+        pattern = SHELL_DEFINITION
+    elif suffix in JS_FAMILY:
+        pattern = JS_DEFINITION
+    elif suffix in JVM_CLR_FAMILY:
+        pattern = JVM_CLR_DEFINITION
+    else:
+        pattern = DEFINITION
+    for m in pattern.finditer(f["text"]):
+        name = next(g for g in m.groups() if g)
+        if name not in seen and parts(name) >= 2 and not name.lower().startswith("test"):
+            seen.add(name)
+            group.append(name)
+            if len(group) == 2:
+                break
+    return group
+
+
 def search_terms(files: list[dict]) -> list[list[str]]:
-    """Up to two distinctive defined names per core file, largest files first.
+    """Up to two distinctive defined names per core file, round-robin across directories.
 
     Names defined in the same file let discovery ask for both at once; copied
     code keeps a file's definitions together, generic vocabulary rarely does.
+    Round-robin directory selection keeps a single large bundled or post-fork
+    subdirectory from consuming every code-search slot.
     """
     core = [f for f in files if f["source"] and f["context"] == "application"
             and not SUPPORT_DIRS & set(Path(f["path"]).parts[:-1]) and Path(f["path"]).name.lower() not in SUPPORT_FILES]
-    seen, groups = set(), []
+    buckets: dict[str, list[dict]] = {}
     for f in sorted(core, key=lambda f: (-f["original_tokens"], f["path"])):
-        group = []
-        suffix = Path(f["path"]).suffix.lower()
-        shell = suffix == ".sh" or (suffix == "" and re.match(r"#!.*\b(?:ba|z|k|da)?sh\b", f["text"]))
-        pattern = C_DEFINITION if suffix in C_FAMILY else SHELL_DEFINITION if shell else JS_DEFINITION if suffix in JS_FAMILY else DEFINITION
-        for m in pattern.finditer(f["text"]):
-            name = next(g for g in m.groups() if g)
-            if name not in seen and parts(name) >= 2 and not name.lower().startswith("test"):
-                seen.add(name)
-                group.append(name)
-                if len(group) == 2:
+        buckets.setdefault(Path(f["path"]).parent.as_posix(), []).append(f)
+    queues = [buckets[d] for d in sorted(buckets, key=lambda d: (-buckets[d][0]["original_tokens"], d))]
+    seen, groups = set(), []
+    while queues and len(groups) < 6:
+        next_queues = []
+        for queue in queues:
+            if len(groups) >= 6:
+                break
+            while queue:
+                group = _extract_group(queue.pop(0), seen)
+                if group:
+                    groups.append(group)
                     break
-        if group:
-            groups.append(group)
-        if len(groups) == 6:
-            break
+            if queue:
+                next_queues.append(queue)
+        queues = next_queues
     return groups

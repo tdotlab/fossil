@@ -21,7 +21,9 @@ def assess(result: dict, target: dict, candidate: dict) -> dict:
     docs = [r for r in target["inventory"]["references"] if name and r["repository"].lower() == name
             and not r["path"].lower().endswith(("lock", "lock.json", "package.json", "go.sum"))
             and relationship(r.get("statement", r["text"]))]
-    shared = sorted({c["sha"] for c in target["git"].get("commits", [])} & {c["sha"] for c in candidate["git"].get("commits", [])})
+    target_shas = {c["sha"] for c in target["git"].get("commits", [])} | set(target["git"].get("root_commits", []))
+    cand_shas = {c["sha"] for c in candidate["git"].get("commits", [])} | set(candidate["git"].get("root_commits", []))
+    shared = sorted(target_shas & cand_shas)
     parent = target.get("metadata", {}).get("parent", {}) or {}
     is_parent = name and parent.get("full_name", "").lower() == name
     result.update(documentary=docs, shared_commits=shared, scope="undetermined")

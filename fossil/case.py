@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,25 @@ def public_inventory(inv: dict) -> dict:
 def save(case: dict, path: Path) -> None:
     (path / "case.json").write_text(json.dumps(case, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (path / "report.md").write_text(render(case), encoding="utf-8")
+
+
+def _only_python_token_count_diff(new_pub: dict, old_pub: dict) -> bool:
+    """Detect the Python 3.11 vs 3.12+ PEP 701 f-string tokenization boundary on .py files."""
+    if any(new_pub.get(k) != old_pub.get(k) for k in set(new_pub) | set(old_pub) if k != "files"):
+        return False
+    nf, of = new_pub.get("files", []), old_pub.get("files", [])
+    if len(nf) != len(of):
+        return False
+    saw_py_diff = False
+    for a, b in zip(nf, of):
+        if a == b:
+            continue
+        if not str(a.get("path", "")).endswith(".py"):
+            return False
+        if {k: v for k, v in a.items() if k != "original_tokens"} != {k: v for k, v in b.items() if k != "original_tokens"}:
+            return False
+        saw_py_diff = True
+    return saw_py_diff
 
 
 def investigate(target: str, candidates: list[str], path: Path, *, discover: bool = False, client=None, max_candidates: int = 4, ai=None, follow_up: Path | None = None, exclude: list[str] = ()) -> dict:
@@ -61,6 +81,8 @@ def investigate(target: str, candidates: list[str], path: Path, *, discover: boo
         return info
 
     case["target"] = acquire(target, "target")
+    target_commits = case["target"].get("git", {}).get("commits") or []
+    target_newest = max((c["committed"] for c in target_commits if c.get("committed")), default=None) or case["target"].get("metadata", {}).get("pushed_at")
     leads = {}
     for c in candidates:
         leads[c] = ["Explicit candidate supplied by operator"]
@@ -115,7 +137,22 @@ def investigate(target: str, candidates: list[str], path: Path, *, discover: boo
         label = "candidate-" + str(attempts)
         try:
             hits = search_hits(case["discovery"])
-            candidate = acquire(value, label, hits.get((name or key(value)).lower(), set()))
+            priority = hits.get((name or key(value)).lower(), set())
+            acquire_target = value
+            era_fn = getattr(client, "era_ref", None)
+            if era_fn and target_newest and "@" not in value and not Path(value).expanduser().exists():
+                pinned = era_fn(name or value, target_newest)
+                if pinned:
+                    acquire_target = (name or value) + "@" + pinned
+                    case["discovery"].append({"action": "era alignment", "detail": f"{acquire_target} selected near target date {target_newest}"})
+            try:
+                candidate = acquire(acquire_target, label, priority)
+            except AcquisitionError:
+                if acquire_target == value:
+                    raise
+                shutil.rmtree(path / "snapshots" / label, ignore_errors=True)
+                case["discovery"].append({"action": "era alignment fallback", "detail": f"Could not acquire {acquire_target}; falling back to default revision of {value}"})
+                candidate = acquire(value, label, priority)
             result = compare(inventories["target"], inventories[label])
             result = assess(result, case["target"], candidate)
             result.update(candidate=candidate, provenance=reasons)
@@ -169,8 +206,11 @@ def replay(path: Path) -> dict:
             raise AcquisitionError("Snapshot integrity check failed: " + item["input"])
         # Search hints steer discovery, not verdicts; they may improve between versions.
         hints = {"symbols", "search_terms", "package_name", "page_references"}
-        if {k: v for k, v in public_inventory(inv).items() if k not in hints} != {k: v for k, v in item["inventory"].items() if k not in hints}:
-            raise AcquisitionError("Snapshot-derived inventory does not match case ledger: " + item["input"] + note)
+        new_pub = {k: v for k, v in public_inventory(inv).items() if k not in hints}
+        old_pub = {k: v for k, v in item["inventory"].items() if k not in hints}
+        if new_pub != old_pub:
+            pep701 = "; only Python token counts differ (Python 3.12+ PEP 701 changed f-string tokenization; replay on the matching Python 3.11 vs 3.12+ version)" if _only_python_token_count_diff(new_pub, old_pub) else ""
+            raise AcquisitionError("Snapshot-derived inventory does not match case ledger: " + item["input"] + note + pep701)
         return inv
     target = load(case["target"])
     from .assessment import assess

@@ -8,11 +8,17 @@ from urllib.parse import unquote, urlencode
 
 from .acquire import AcquisitionError, repo_name
 from .assessment import DERIVATION, INFLUENCE, relationship
-from .inventory import SOURCE, SUPPORT_DIRS, context
+from .inventory import SOURCE, SUPPORT_DIRS, context, parts
 
 
 MAX_LEADS = 24
+MAX_CODE_SEARCHES = 5
 DOC = re.compile(r"readme|notice|copying|licen[cs]e|authors|credits|history", re.I)
+GENERIC_FILENAMES = {
+    "__init__.py", "main.py", "app.py", "cli.py", "utils.py", "helpers.py", "common.py", "config.py",
+    "index.js", "index.ts", "main.js", "main.ts", "main.go", "lib.rs", "mod.rs", "main.rs",
+    "init.lua", "index.php", "program.cs",
+}
 
 
 def credits(ref: dict) -> bool:
@@ -44,8 +50,8 @@ def own_source(path: str | None) -> bool:
 
 def authored(path: str) -> bool:
     """Whether a file is written by people rather than generated or boilerplate tool configuration."""
-    parts = Path(path).parts
-    return not any(p.startswith(".") for p in parts) and not re.search(r"(?:\.lock|-lock\.json|-lock\.ya?ml|^go\.sum)$", parts[-1])
+    parts_ = Path(path).parts
+    return not any(p.startswith(".") for p in parts_) and not re.search(r"(?:\.lock|-lock\.json|-lock\.ya?ml|^go\.sum)$", parts_[-1])
 
 
 VENDOR_PATH = re.compile(r"(?:^|/)github\.com/([\w.!-]+)/([\w.!@+-]+)/")
@@ -65,25 +71,38 @@ def search_hits(trail: list[dict]) -> dict[str, set[str]]:
 
 
 CONFIRMING = {"code_overlap", "component_overlap", "corroborated_derivation", "corroborated_component", "shared_history", "declared_fork"}
+PROJECT_CONFIRMING = {"code_overlap", "corroborated_derivation", "shared_history", "declared_fork"}
 
 
 def second_hop(candidate: dict, inventory: dict, result: dict, skip: set[str]) -> list[tuple[str, list[str]]]:
     """Repositories that a confirmed copy names, ranked by how much shared code names them.
 
-    A copy of the target often keeps credits the target lost. A repository counts only when it is
-    named inside files that overlapped the target, or by their vendored path; the copy's other links describe the copy, not the
-    shared code. A relationship statement in the copy's docs strengthens such a lead but cannot make
-    one: on its own it led to the upstream once in seven benchmark hops (bench/RESULTS.md).
-    These are leads only: each still has to show source overlap with the target itself.
+    When a candidate confirms project-level overlap and is itself a GitHub fork, its GitHub fork source
+    and parent metadata are nominated first at zero extra HTTP cost. Otherwise, a repository counts when
+    it is named inside files that overlapped the target, or by their vendored/module-cache path; the
+    copy's other links describe the copy, not the shared code. A relationship statement in the copy's docs
+    strengthens such a lead but cannot make one: on its own it led to the upstream once in seven benchmark
+    hops (bench/RESULTS.md). These are leads only: each still has to show source overlap with the target.
     """
     if result["verdict"] not in CONFIRMING:
         return []
     matched = {m["candidate_path"] for m in result["matches"]}
     source = (candidate.get("repository") or candidate["input"]).lower()
+    hops = []
+    seen_hops = set()
+    # A project-level match against a GitHub fork points directly to its fork network root/parent.
+    # Component-only matches (e.g. a vendored dependency inside a forked app) do not propagate the app's parent.
+    if result["verdict"] in PROJECT_CONFIRMING:
+        meta = candidate.get("metadata") or {}
+        for key in ("source", "parent"):
+            name = repo_name((meta.get(key) or {}).get("full_name", ""))
+            if name and name.lower() not in skip and name.lower() != source and name.lower() not in seen_hops:
+                seen_hops.add(name.lower())
+                hops.append((name, [f"GitHub fork {key} of confirmed candidate {source}"]))
     found, stated = {}, {}
     for ref in inventory["references"]:
         name = repo_name(ref["repository"])
-        if not name or name.lower() in skip or name.lower() == source:
+        if not name or name.lower() in skip or name.lower() == source or name.lower() in seen_hops:
             continue
         if SUPPORT_DIRS & set(Path(ref["path"]).parts[:-1]):
             continue  # CI, packaging and doc tooling link to their own dependencies
@@ -100,18 +119,19 @@ def second_hop(candidate: dict, inventory: dict, result: dict, skip: set[str]) -
         if m:
             owner, repo = (re.sub(r"!([a-z])", lambda c: c.group(1).upper(), x) for x in (m.group(1), m.group(2).partition("@")[0]))
             name = repo_name(owner + "/" + repo)
-            if name and name.lower() not in skip and name.lower() != source:
+            if name and name.lower() not in skip and name.lower() != source and name.lower() not in seen_hops:
                 e = found.setdefault(name.lower(), {"name": name, "files": set(), "example": None})
                 e["files"].add(path)
+                e["vendor_path"] = True
                 e.setdefault("path", path)
     for key, e in found.items():
         e["relation"] = key in stated
         if e["relation"]:
             e["example"] = stated[key]
-    # One stray link in one shared file is not enough; two shared files, or one plus a statement, is.
-    score = lambda e: len(e["files"]) + 2 * e["relation"]
+    # One stray link in one shared file is not enough; two shared files, one plus a statement,
+    # or a structural Go vendor/module-cache path (even for a single-file library) is.
+    score = lambda e: len(e["files"]) + 2 * e["relation"] + (1 if e.get("vendor_path") else 0)
     ranked = sorted((e for e in found.values() if score(e) >= 2), key=lambda e: (-score(e), e["name"].lower()))
-    hops = []
     for e in ranked:
         basis = f"{len(e['files'])} file(s) it shares with the target" + (" and a relationship statement" if e["relation"] else "")
         ex = e["example"]
@@ -125,8 +145,14 @@ def find_candidates(target: dict, inventory: dict, client, *, ai=None, exclude: 
     trail = []
     own = target.get("repository", "").lower()
     excluded = {}
+    core_basenames = {
+        Path(f["path"]).name.lower()
+        for f in inventory.get("files", [])
+        if f.get("source") and f.get("context") == "application"
+        and Path(f["path"]).name.lower() not in GENERIC_FILENAMES
+    }
 
-    def add(name: str, reason: str, rank: int, *, query: str | None = None, position: int = 99):
+    def add(name: str, reason: str, rank: int, *, query: str | None = None, position: int = 99, channel: str | None = None):
         base, sep, ref = name.partition("@")
         valid = repo_name(base)
         if valid and sep:
@@ -138,20 +164,25 @@ def find_candidates(target: dict, inventory: dict, client, *, ai=None, exclude: 
             return
         key = valid.lower()
         if key not in ranked:
-            ranked[key] = {"name": valid, "rank": rank, "reasons": {}, "queries": set(), "position": position}
+            ranked[key] = {"name": valid, "base_rank": rank, "rank": rank, "reasons": {}, "queries": set(), "channels": set(), "position": position}
         entry = ranked[key]
         if query:
             # Independent code searches converging on one repository is stronger than any single hit.
             entry["queries"].add(query)
             rank = min(rank + 10, rank + 5 * (len(entry["queries"]) - 1))
-        entry["rank"] = max(entry["rank"], rank)
+        if channel:
+            entry["channels"].add(channel)
+        entry["base_rank"] = max(entry["base_rank"], rank)
+        n_channels = len(entry["channels"])
+        convergence = 10 if n_channels >= 3 else 6 if n_channels == 2 else 0
+        entry["rank"] = entry["base_rank"] + convergence
         entry["position"] = min(entry["position"], position)
         entry["reasons"][reason] = max(rank, entry["reasons"].get(reason, 0))
 
     meta = target.get("metadata", {})
     for key in ("parent", "source"):
         if meta.get(key):
-            add(meta[key]["full_name"], "GitHub fork " + key + " metadata", 100)
+            add(meta[key]["full_name"], "GitHub fork " + key + " metadata", 100, channel="fork_meta")
     links = inventory["references"] + inventory.get("page_references", [])
     for ref in links:
         relation = credits(ref)
@@ -165,7 +196,8 @@ def find_candidates(target: dict, inventory: dict, client, *, ai=None, exclude: 
         snippet = 75 if ref.get("ref") else 40
         rank = 30 if relation and bundled else 90 if relation and doc else snippet if relation else 25 if doc else 10
         where = f"GitHub Pages link {ref['page']}, read as {ref['repository']}, at" if ref.get("page") else "Target reference at"
-        add(ref["repository"] + ("@" + ref["ref"] if ref.get("ref") else ""), f"{where} {ref['path']}:{ref['line']}: {ref['text'][:220]}", rank)
+        add(ref["repository"] + ("@" + ref["ref"] if ref.get("ref") else ""), f"{where} {ref['path']}:{ref['line']}: {ref['text'][:220]}", rank,
+            channel=None if bundled else "target_ref")
     # A repository the target links on many lines runs through its history: kt-paperclip's changelog and docs
     # link thoughtbot/paperclip 25 times. Ranked as 25 separate plain mentions, it lost its place to single
     # code-search hits. Bundled files describe their own lineage and do not count, nor do lockfiles and dotfile
@@ -176,10 +208,10 @@ def find_candidates(target: dict, inventory: dict, client, *, ai=None, exclude: 
             mentions.setdefault(ref["repository"].lower(), {"name": ref["repository"], "lines": set()})["lines"].add((ref["path"], ref["line"]))
     for e in mentions.values():
         if len(e["lines"]) >= 3:
-            add(e["name"], f"Target links it on {len(e['lines'])} lines", 45 + 2 * min(len(e["lines"]), 10))
+            add(e["name"], f"Target links it on {len(e['lines'])} lines", 45 + 2 * min(len(e["lines"]), 10), channel="target_ref")
     trail.append({"action": "target evidence", "detail": f"Extracted {len(ranked)} non-self repository references; these are leads, not ancestry findings"})
 
-    def search(kind, query):
+    def search(kind, query) -> int | None:
         try:
             data = client.get("/search/" + kind + "?" + urlencode({"q": query, "per_page": 10}))
             items = data.get("items", [])
@@ -187,22 +219,65 @@ def find_candidates(target: dict, inventory: dict, client, *, ai=None, exclude: 
             if data.get("incomplete_results"):
                 trail.append({"action": "search limitation", "detail": "GitHub marked search incomplete", "query": query})
             for position, item in enumerate(items):
-                name = item.get("repository", {}).get("full_name") if kind == "code" else item.get("full_name")
-                if name:
-                    rank = (60 if own_source(item.get("path")) else 45) if kind == "code" else 35
-                    add(name, f"GitHub {kind} search: {query}" + ("; " + item["html_url"] if item.get("html_url") else ""), rank,
-                        query=query if kind == "code" else None, position=position)
-            return True
+                if kind == "code":
+                    repo_info = item.get("repository") or {}
+                    name = repo_info.get("full_name")
+                    if name:
+                        is_fork = bool(repo_info.get("fork"))
+                        hit_path = item.get("path")
+                        is_own = own_source(hit_path)
+                        rank = (60 if is_own else 45) - (8 if is_fork else 0)
+                        if is_own and hit_path and Path(hit_path).name.lower() in core_basenames:
+                            rank += 2
+                        add(name, f"GitHub code search: {query}" + ("; " + item["html_url"] if item.get("html_url") else ""), rank,
+                            query=query, position=position, channel="code_search" if is_own and not is_fork else None)
+                else:
+                    name = item.get("full_name")
+                    if name:
+                        is_fork = bool(item.get("fork"))
+                        rank = 28 if is_fork else 35
+                        add(name, f"GitHub repositories search: {query}" + ("; " + item["html_url"] if item.get("html_url") else ""), rank,
+                            position=position, channel=None if is_fork else "repo_search")
+            return len(items)
         except AcquisitionError as e:
             trail.append({"action": "code search" if kind == "code" else "repository search", "query": query, "status": "failed: " + str(e)})
-            return False
+            return None
 
     # Distinctive lexical identifiers are a route beyond explicit acknowledgements.
     # Names defined in the same file are searched together: both must appear in one result file.
+    # Zero-hit paired queries move on to the next directory-diverse group (capped at 3 productive / 5 total);
+    # if every paired query returns nothing, fall back to individual distinctive symbols within the same cap.
     groups = inventory.get("search_terms") or [[s] for s in inventory["symbols"]]
-    for group in groups[:3]:
-        if not search("code", " ".join('"' + s + '"' for s in group)):
+    productive = code_calls = 0
+    errored = False
+    for group in groups:
+        if productive >= 3 or code_calls >= MAX_CODE_SEARCHES:
+            break
+        code_calls += 1
+        count = search("code", " ".join('"' + s + '"' for s in group))
+        if count is None:
+            errored = True
             break  # repeated 401/rate-limit requests are useless
+        if count > 0:
+            productive += 1
+    if not errored and productive == 0 and code_calls < MAX_CODE_SEARCHES:
+        tried = {group[0] for group in groups if len(group) == 1}
+        singles = sorted(
+            (s for group in groups if len(group) > 1 for s in group if s not in tried),
+            key=lambda s: (-parts(s), -len(s), s),
+        )
+        for sym in singles:
+            if productive >= 2 or code_calls >= MAX_CODE_SEARCHES:
+                break
+            if sym in tried:
+                continue
+            tried.add(sym)
+            code_calls += 1
+            count = search("code", '"' + sym + '"')
+            if count is None:
+                break
+            if count > 0:
+                productive += 1
     # Query names actually present in target acknowledgements, never a built-in mapping.
     relation_names = []
     for ref in links:

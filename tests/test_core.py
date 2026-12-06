@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -141,13 +142,13 @@ class CoreTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"], check=True)
         (a / "note.txt").write_text("uncommitted evidence")
         case = self.root / "case"
-        run = subprocess.run(["python", "-m", "fossil", "investigate", str(a), "--candidate", str(b), "--no-discovery", "--case", str(case)], capture_output=True, text=True)
+        run = subprocess.run([sys.executable, "-m", "fossil", "investigate", str(a), "--candidate", str(b), "--no-discovery", "--case", str(case)], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         ledger = json.loads((case / "case.json").read_text())
         self.assertEqual(ledger["comparisons"][0]["verdict"], "code_overlap")
         self.assertTrue(ledger["target"]["git"]["dirty"])
         self.assertTrue((case / "report.md").is_file())
-        replay = subprocess.run(["python", "-m", "fossil", "replay", str(case)], capture_output=True, text=True)
+        replay = subprocess.run([sys.executable, "-m", "fossil", "replay", str(case)], capture_output=True, text=True)
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertIn("verified", replay.stdout.lower())
 

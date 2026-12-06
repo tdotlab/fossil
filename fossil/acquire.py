@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 MAX_FILE = 1_000_000
 MAX_TOTAL = 50_000_000
 MAX_FILES = 10_000
+LOG_LIMIT = 500
 SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", ".fossil", ".tox", ".next", "dist", "build", ".cache", ".ssh", ".aws", ".gnupg"}
 REPO_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 
@@ -136,15 +137,21 @@ def history(path: Path, revision: str = "HEAD") -> dict:
         sha = git(path, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}").strip()
     except AcquisitionError:
         return {"available": False}
-    rows = git(path, "log", "-n", "500", "--format=%H%x09%aI%x09%cI%x09%s", sha).splitlines()
+    rows = git(path, "log", "-n", str(LOG_LIMIT), "--format=%H%x09%aI%x09%cI%x09%s", sha).splitlines()
     commits = []
     for row in rows:
         parts = row.split("\t", 3)
         if len(parts) == 4:
             commits.append(dict(zip(("sha", "authored", "committed", "subject"), parts)))
     shallow = git(path, "rev-parse", "--is-shallow-repository").strip() == "true"
-    return {"available": True, "head": sha, "shallow": shallow, "log_limit": 500,
-            "dirty": bool(git(path, "status", "--porcelain")), "commits": commits,
+    root_commits = []
+    if not shallow:
+        try:
+            root_commits = [line.strip() for line in git(path, "rev-list", "--max-parents=0", sha).splitlines() if line.strip()][:20]
+        except AcquisitionError:
+            root_commits = []
+    return {"available": True, "head": sha, "shallow": shallow, "log_limit": LOG_LIMIT,
+            "dirty": bool(git(path, "status", "--porcelain")), "commits": commits, "root_commits": root_commits,
             "note": "Dates are author-controlled observations; the earliest sampled commit is not necessarily the project's origin."}
 
 
