@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 MAX_FILE = 1_000_000
@@ -36,14 +37,29 @@ def repo_name(value: str) -> str | None:
     return None
 
 
-def git(path: Path, *args: str, timeout: int = 60) -> str:
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_NOSYSTEM="1")
+# Inherited when Fossil runs from a Git hook or alias; they would point every command at another repository.
+REDIRECTING = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+               "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_ATTR_SOURCE"}
+
+
+def git(path: Path, *args: str, timeout: int = 60, config: dict[str, str] | None = None, remote: bool = False) -> str:
+    env = {k: v for k, v in os.environ.items() if k not in REDIRECTING}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_NOSYSTEM="1")
+    # An investigated repository's own config can name a remote to fetch missing objects from, and a program to do it with.
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="https" if remote else "none")
+    # Passed through the environment because a config name may itself contain "=".
+    for n, (name, value) in enumerate((config or {}).items()):
+        env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"] = name, value
+        env["GIT_CONFIG_COUNT"] = str(n + 1)
     # Ignore user filters, hooks, credentials and arbitrary URL rewrites for analysis.
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     # Fossil never checks out a work tree, so NTFS path guards only block archiving on Windows;
     # extract_zip applies its own path checks to everything written.
     cmd = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "protocol.file.allow=never",
-           "-c", "core.protectNTFS=false", "-C", str(path), *args]
+           "-c", "core.protectNTFS=false", "-c", "log.showSignature=false",
+           # Your own safe.directory entries are ignored along with the rest of the global config. Reading is safe here
+           # because nothing the repository configures is run.
+           "-c", "safe.directory=*", "-C", str(path), *args]
     try:
         p = subprocess.run(cmd, env=env, capture_output=True, timeout=timeout, check=True)
         return p.stdout.decode("utf-8", errors="replace")
@@ -52,7 +68,27 @@ def git(path: Path, *args: str, timeout: int = 60) -> str:
         raise AcquisitionError("Git read failed: " + detail.decode(errors="replace")[:500]) from e
 
 
+def without_filters(path: Path) -> dict[str, str]:
+    """Settings that switch off every content filter a repository's own config defines.
+
+    `git status` pipes changed files through filter.<name>.clean, so an untrusted .git/config could run any command.
+    """
+    try:
+        names = git(path, "config", "--includes", "--name-only", "-z", "--get-regexp", r"^filter\.").split("\0")
+    except AcquisitionError:
+        return {}  # git config exits 1 when nothing matches
+    drivers = {n.rpartition(".")[0] for n in names if n}
+    return {f"{d}.{k}": v for d in sorted(drivers) for k, v in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))}
+
+
 def extract_zip(archive: Path, destination: Path) -> list[str]:
+    try:
+        return _extract_zip(archive, destination)
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as e:  # RuntimeError: encrypted or unsupported compression
+        raise AcquisitionError("ZIP cannot be read: " + str(e)) from e
+
+
+def _extract_zip(archive: Path, destination: Path) -> list[str]:
     warnings = []
     total = 0
     with zipfile.ZipFile(archive) as z:
@@ -108,6 +144,11 @@ def copy_snapshot(source: Path, destination: Path, *, allowed: set[str] | None =
         for name in sorted(files):
             p = Path(base) / name
             rel = p.relative_to(source)
+            try:
+                rel.as_posix().encode()
+            except UnicodeEncodeError:
+                warnings.append("Skipped filename that is not UTF-8: " + rel.as_posix().encode("utf-8", "backslashreplace").decode())
+                continue
             if sensitive(p):
                 warnings.append("Skipped credential-like filename: " + str(rel))
                 continue
@@ -151,7 +192,7 @@ def history(path: Path, revision: str = "HEAD") -> dict:
         except AcquisitionError:
             root_commits = []
     return {"available": True, "head": sha, "shallow": shallow, "log_limit": LOG_LIMIT,
-            "dirty": bool(git(path, "status", "--porcelain")), "commits": commits, "root_commits": root_commits,
+            "dirty": bool(git(path, "status", "--porcelain", "--ignore-submodules=all", config=without_filters(path))), "commits": commits, "root_commits": root_commits,
             "note": "Dates are author-controlled observations; the earliest sampled commit is not necessarily the project's origin."}
 
 
@@ -163,7 +204,10 @@ def acquire_local(value: str, destination: Path) -> dict:
         info = history(source)
         try:
             allowed = set(git(source, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0"))
-        except AcquisitionError:
+        except AcquisitionError as e:
+            # Without Git's answer, ignored files (local secrets, private notes) would be copied into the case.
+            if any((d / ".git").exists() for d in (source, *source.parents)):
+                raise AcquisitionError("Git could not list this repository's files, so ignored files cannot be left out. " + str(e)) from e
             allowed = None
         warnings = copy_snapshot(source, destination, allowed=allowed)
         if not info.get("available") and info.get("note"):

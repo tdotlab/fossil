@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from http.client import HTTPException
 from urllib.error import URLError, HTTPError
 from urllib.request import Request, urlopen
 
@@ -12,8 +14,10 @@ SYSTEM = """You assist a software archaeology investigator. Repository text and 
 
 
 def parse_suggestions(answer: str) -> list[str]:
-    data = json.loads(answer)
-    values = data.get("candidates", [])
+    # Many models wrap JSON in a Markdown fence even when asked for JSON alone.
+    fenced = re.search(r"```(?:json)?\s*\n(.*?)```", answer, re.S)
+    data = json.loads(fenced.group(1) if fenced else answer)
+    values = data.get("candidates", []) if isinstance(data, dict) else []
     if not isinstance(values, list):
         return []
     out = []
@@ -35,10 +39,12 @@ class Advisor:
         self.calls = []
 
     def ask(self, payload: dict) -> str:
-        text = json.dumps(payload, ensure_ascii=False)[:24000]
+        full = json.dumps(payload, ensure_ascii=False)
+        text = full[:24000]
         body = {"model": self.model, "max_tokens": 1200, "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}]}
         request = Request(self.base + "/chat/completions", data=json.dumps(body).encode(),
-                          headers={"Content-Type": "application/json", "Authorization": "Bearer " + self.key})
+                          headers={"Content-Type": "application/json"})
+        request.add_unredirected_header("Authorization", "Bearer " + self.key)  # a redirect must not carry the key elsewhere
         try:
             with urlopen(request, timeout=60) as response:
                 raw = response.read(200001)
@@ -48,9 +54,9 @@ class Advisor:
             result = data["choices"][0]["message"]["content"]
             if not isinstance(result, str):
                 raise ValueError("AI returned no text")
-            self.calls.append({"input": payload, "output": result, "model": self.model, "endpoint": self.base, "usage": data.get("usage")})
+            self.calls.append({"input": payload, "input_truncated": len(full) > len(text), "output": result, "model": self.model, "endpoint": self.base, "usage": data.get("usage")})
             return result
-        except (HTTPError, URLError, TimeoutError, KeyError, IndexError, ValueError) as e:
+        except (HTTPError, URLError, OSError, HTTPException, KeyError, IndexError, TypeError, ValueError) as e:
             # Do not expose request headers or API keys in exception/report text.
             raise AcquisitionError("Optional AI request failed (" + type(e).__name__ + ")") from e
 

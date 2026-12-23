@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
 from .acquire import AcquisitionError
-from .case import investigate, replay
+from .case import investigate, load_case, replay
 
 
 def main(argv=None) -> int:
@@ -36,7 +35,11 @@ def main(argv=None) -> int:
     try:
         if args.command == "history":
             for path in sorted(args.cases.glob("*/case.json")):
-                c = json.loads(path.read_text(encoding="utf-8"))
+                try:
+                    c = load_case(path.parent)
+                except (AcquisitionError, OSError) as e:
+                    print("Fossil: skipped:", e, file=sys.stderr)
+                    continue
                 print(c["created_at"], c["id"], c["target"]["input"], path.parent)
             return 0
         if args.command == "replay":
@@ -48,7 +51,9 @@ def main(argv=None) -> int:
             parser.error("--offline and --refresh are mutually exclusive")
         path = (args.case or Path.home() / ".fossil" / "cases" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")).resolve()
         client = None
-        if not args.no_discovery or any(not Path(x).expanduser().exists() for x in [args.target] + args.candidate):
+        # A follow-up revisits the earlier case's candidates, which are often GitHub repositories.
+        revisited = [c["candidate"]["input"] for c in load_case(args.follow_up, "comparisons")["comparisons"]] if args.follow_up else []
+        if not args.no_discovery or any(not Path(x).expanduser().exists() for x in [args.target] + args.candidate + revisited):
             from .github import GitHub
             client = GitHub(args.cache.resolve(), offline=args.offline, refresh=args.refresh)
         ai = None
@@ -63,7 +68,11 @@ def main(argv=None) -> int:
             print(f"{c['candidate']['input']}: {c['verdict']} ({len(c['matches'])} source matches)")
         if not case["comparisons"]:
             print("No candidate comparison completed; see discovery trail and limitations.")
-        return 0
+        # A candidate the operator named and Fossil could not compare is a failure, not a negative finding.
+        named = [x for x in case["leads"] if x["repository"] in args.candidate and x["status"].startswith(("failed:", "not examined:"))]
+        for lead in named:
+            print(f"Fossil: {lead['repository']} was not compared: {lead['status']}", file=sys.stderr)
+        return 2 if named else 0
     except (AcquisitionError, OSError, ValueError) as e:
         print("Fossil:", str(e), file=sys.stderr)
         return 2
