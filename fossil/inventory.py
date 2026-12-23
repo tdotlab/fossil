@@ -56,8 +56,19 @@ def python_tokens(text: str) -> tuple[list[str], list[int]]:
             tokens.append(value)
             lines.append(t.start[0])
         return tokens, lines
-    except (SyntaxError, ValueError, py_tokenize.TokenError, RecursionError):
+    except (SyntaxError, ValueError, py_tokenize.TokenError, RecursionError, MemoryError):
         return generic_tokens(text)  # Python 2/incomplete files retain the generic lexical fallback.
+
+
+def source_lines(text: str, *, legacy: bool = False) -> list[str]:
+    """Lines as Git, editors and token positions count them: only a newline ends one.
+
+    str.splitlines also breaks at form feeds, common in GNU C, which shifted every quoted line after one.
+    legacy=True reproduces cases from before 0.7.1.
+    """
+    if legacy:
+        return text.splitlines()
+    return text.removesuffix("\n").replace("\r\n", "\n").split("\n") if text else []
 
 
 def generic_tokens(text: str) -> tuple[list[str], list[int]]:
@@ -107,7 +118,7 @@ def dependencies(path: str, text: str) -> list[str]:
             return [m.group(1).lower() for line in text.splitlines() if (m := re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)(?=\s*(?:[<>=!~;\[#]|$))", line))]
         if Path(path).name == "go.mod":
             return re.findall(r"^\s*([\w.-]+/[\w./-]+)\s+v\d", text, re.M)
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, RecursionError):
         pass
     return []
 
@@ -136,7 +147,7 @@ def manifest_name(name: str, text: str) -> str:
             pattern = {"setup.cfg": r"(?ms)^\[metadata\].*?^name\s*=\s*([\w.-]+)", "setup.py": r"\bname\s*=\s*['\"]([\w.-]+)['\"]"}.get(name, r"\.name\s*=\s*['\"]([\w.-]+)['\"]")
             m = re.search(pattern, text)
             found = m and m.group(1)
-    except (ValueError, TypeError, AttributeError, IndexError):
+    except (ValueError, TypeError, AttributeError, IndexError, RecursionError):
         return ""
     # Scoped npm and Composer names are vendor/package; the vendor is not the project's name.
     return found.rsplit("/", 1)[-1] if isinstance(found, str) else ""
@@ -169,7 +180,7 @@ def statement(text_lines: list[str], number: int, m: re.Match, previous_link_end
     return found[:700]
 
 
-def inspect(root: Path, priority: frozenset[str] | set[str] = frozenset()) -> dict:
+def inspect(root: Path, priority: frozenset[str] | set[str] = frozenset(), *, legacy_lines: bool = False) -> dict:
     files, refs, pages, deps, licenses, warnings = [], [], [], set(), [], []
     total = 0
     paths = []
@@ -202,7 +213,7 @@ def inspect(root: Path, priority: frozenset[str] | set[str] = frozenset()) -> di
         deps.update(dependencies(rel, text))
         if re.match(r"(?i)^(licen[cs]e|copying|notice)", p.name):
             licenses.append({"path": rel, "sha256": hashlib.sha256(raw).hexdigest(), "excerpt": text[:700]})
-        text_lines = text.splitlines()
+        text_lines = source_lines(text, legacy=legacy_lines)
         for number, line in enumerate(text_lines, 1):
             for m in URL.finditer(line):
                 name = m.group(1).rstrip(".,;)").removesuffix(".git")

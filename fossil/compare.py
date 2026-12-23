@@ -7,6 +7,8 @@ import re
 from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 
+from .inventory import source_lines
+
 SHINGLE = 25
 MIN_MATCH = 80
 MAX_PAIRS = 60
@@ -51,7 +53,7 @@ def anchored_blocks(a: list[str], b: list[str]) -> list[tuple[int, int, int]]:
     return blocks
 
 
-def compare(target: dict, candidate: dict, *, anchored: bool = True) -> dict:
+def compare(target: dict, candidate: dict, *, anchored: bool = True, legacy_lines: bool = False) -> dict:
     """Overlap between two inventories. anchored=False reproduces cases from before 0.6, which skipped over-budget pairs."""
     left = [f for f in target["files"] if f["source"] and informative(f["tokens"])]
     right = [f for f in candidate["files"] if f["source"] and informative(f["tokens"])]
@@ -111,7 +113,7 @@ def compare(target: dict, candidate: dict, *, anchored: bool = True) -> dict:
             matches.append({"kind": kind, "target_path": a["path"], "candidate_path": b["path"],
                             "target_lines": al, "candidate_lines": bl, "tokens": n, "context": ctx,
                             "target_sha256": a["sha256"], "candidate_sha256": b["sha256"],
-                            "example": "\n".join(a["text"].splitlines()[al[0]-1:min(al[1], al[0]+10)]),
+                            "example": "\n".join(source_lines(a["text"], legacy=legacy_lines)[al[0]-1:min(al[1], al[0]+10)]),
                             "token_sha256": hashlib.sha256("\x1f".join(a["tokens"][x:x+n]).encode()).hexdigest()})
             if ctx == "application":
                 covered[a["path"]].append((x, x+n))

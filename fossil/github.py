@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -60,12 +61,15 @@ class GitHub:
                 raw = response.read(8_000_001)
             if len(raw) > 8_000_000:
                 raise AcquisitionError("GitHub response exceeds 8 MB")
-            data = json.loads(raw)
         except HTTPError as e:
             self.trail.append({"url": url, "status": "HTTP " + str(e.code), "observed_at": now})
             raise AcquisitionError(f"GitHub HTTP {e.code} for {route}; code search needs a token, and rate limits may apply") from e
-        except (URLError, TimeoutError, OSError) as e:
+        except (URLError, TimeoutError, OSError, HTTPException) as e:
             raise AcquisitionError("GitHub network request failed: " + str(e)) from e
+        try:
+            data = json.loads(raw)
+        except ValueError as e:
+            raise AcquisitionError("GitHub returned a response that is not JSON for " + route) from e
         digest = hashlib.sha256(raw).hexdigest()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -127,20 +131,28 @@ class GitHub:
                 raise AcquisitionError("Offline Git cache miss: " + name)
             with tempfile.TemporaryDirectory(dir=repo.parent) as tmp:
                 tmp_path = Path(tmp)
-                git(tmp_path, "clone", "--depth", str(CLONE_DEPTH), "--no-checkout", "--", "https://github.com/" + name + ".git", "repo", timeout=180)
+                git(tmp_path, "clone", "--depth", str(CLONE_DEPTH), "--no-checkout", "--", "https://github.com/" + name + ".git", "repo", timeout=180, remote=True)
                 shutil.move(str(tmp_path / "repo"), repo)
         elif self.refresh and not self.offline:
-            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", timeout=180)
+            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", timeout=180, remote=True)
             # Fetch a default-branch HEAD even if the branch name changed.
-            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", "HEAD", timeout=180)
+            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", "HEAD", timeout=180, remote=True)
             git(repo, "update-ref", "HEAD", "FETCH_HEAD")
-        try:
-            revision = git(repo, "rev-parse", "--verify", "--end-of-options", (requested_ref or "HEAD") + "^{commit}").strip()
-        except AcquisitionError:
+        # A fetched tag or branch gets no name of its own in the clone; remember it so later runs, offline ones too, can find it.
+        kept = "refs/fossil/" + hashlib.sha256((requested_ref or "").encode()).hexdigest()[:16]
+        names = [requested_ref or "HEAD"] + ([kept] if requested_ref and (self.offline or not self.refresh) else [])
+        for name_ in names:
+            try:
+                revision = git(repo, "rev-parse", "--verify", "--end-of-options", name_ + "^{commit}").strip()
+                break
+            except AcquisitionError:
+                continue
+        else:
             if self.offline or not requested_ref:
                 raise AcquisitionError("Requested revision unavailable in Git cache")
-            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", requested_ref, timeout=180)
-            revision = git(repo, "rev-parse", "FETCH_HEAD").strip()
+            git(repo, "fetch", "--depth", str(CLONE_DEPTH), "origin", requested_ref, timeout=180, remote=True)
+            revision = git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").strip()
+            git(repo, "update-ref", kept, revision)
         # git archive only reads the object database; no checkout filters/hooks execute.
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "snapshot.zip"
